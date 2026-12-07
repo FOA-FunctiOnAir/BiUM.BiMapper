@@ -1,6 +1,5 @@
 # BiUM.BiMapper
 
-
 Fast, dependency-free object mapper for .NET with an AutoMapper-style profile API and a compiled expression engine (map and `IQueryable` projection). MIT licensed.
 
 ```csharp
