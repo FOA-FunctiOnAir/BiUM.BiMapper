@@ -24,12 +24,32 @@ Standalone, dependency-free object mapper (MIT). AutoMapper-style profile API, M
 - Constructors: parameterless (public or not) first, otherwise the widest public constructor whose parameters resolve by name.
 - Projection: no after-maps; nested complex → `x == null ? null : new …`; collections → `Select(…).ToList()/ToArray()/ToHashSet()`; members whose conversion cannot be expressed are skipped; closure members named like `parameters` properties (`new { languageId }`) are replaced by `StrongBox` values so EF keeps them as SQL parameters.
 
+## Feature implementation map
+
+| Area | Where | Notes |
+|---|---|---|
+| Fluent API (members, type maps, reverse, includes, transforms) | `Profile.cs` | Every feature the source generator cannot reproduce sets `TypeMapConfig.UsesUnsupportedGeneratorFeatures`. |
+| Global options (naming conventions, prefixes, replacements, `ShouldMap*`, global ignores, null options, transforms, services) | `MapperConfiguration.cs`, `Internal/NameMatcher.cs` | Name matching is resolved at plan build time only. |
+| Inheritance (`Include`, `IncludeBase`, `IncludeAllDerived`) | `MapperConfiguration.ApplyInheritance`, `MapPlanBuilder` | Base member config is copied to derived maps; polymorphic dispatch by runtime type in map and `TypeIs` conditional in projection. |
+| Open generics | `MapperConfiguration.TryGetTypeMap` | Closed on demand; only member `Ignore` and before/after maps are carried over. |
+| Context features (resolvers, converters, `ITypeConverter`, `Items`, `MaxDepth`, reference tracking) | `Abstractions.cs` (`ResolutionContext`), `Internal/MapEntry.cs` | **Separate compiled plan** `Func<TSource, TDestination?, ResolutionContext, TDestination>`; maps that do not need a context keep the context-free plan (zero cost). A map needs a context when it uses a resolver/converter/type converter, `MaxDepth`, or reference tracking. |
+| Reference tracking | `MapPlanBuilder.UsesPreserveReferences` | Automatic only when the destination type graph is cyclic (AutoMapper rule); `PreserveReferences(bool)` overrides. |
+| Validation | `MapperConfiguration.AssertConfigurationIsValid`, `MapPlanBuilder.GetUnmappedMembers` | `MemberList.Destination` (default), `Source`, `None`. |
+| Expression mapping | `Internal/ExpressionMapper.cs` | Replaces DTO parameter with the projection body and simplifies member access on `MemberInit` / `new` / null-check conditionals. |
+| Data reader, dictionaries, `ExpandoObject` | `Internal/DataReaderMapper.cs`, `MapPlanBuilder.BuildFromDictionary/BuildToDictionary`, `Internal/ObjectConverter.cs` | Map mode only. |
+| Generated maps | `GeneratedMapRegistry.cs`, `Generated/MapHelpers.cs`, `src/BiUM.BiMapper.Generators` | Generated delegate is used when `UseGeneratedMaps` is on, the global options are default and the fingerprint (`v1|Member:I|M|C;…`) matches the runtime config; global after-map expressions are composed around it. |
+| DI | `src/BiUM.BiMapper.DependencyInjection` | `AddBiMapper(assemblies)` / `AddBiMapper(configure, assemblies)`; resolvers via `ActivatorUtilities`. |
+
+Every new feature needs tests in `tests/BiUM.BiMapper.Tests` (and, when it affects generated maps, in the generator tests).
+
 ## Performance notes
 
 - No reflection on the hot path: reflection and `Compile()` run once per type pair. Typed `Map<TSource, TDestination>` resolves the compiled delegate through a static generic slot index; `Map<TDestination>(object)` uses a per-destination cache of up to 8 runtime source types with a directly compiled `Func<object, TDestination>`.
 - Nested maps are inlined into the parent plan (depth ≤ 6, recursive types fall back to a compiled entry call).
 - `ForAllMaps(Func<Type, Type, LambdaExpression?>)` after-maps are inlined into the compiled plan (BiUM uses it for audit fields); `ForAllMaps(predicate, Action<object, object>)` is invoked as a delegate.
 - `IMapper.Warmup(includeProjections)` compiles every configured map (typed and object entry) and projection; returns failures instead of throwing. BiUM runs it in a background hosted service at startup.
+- `[IgnoreMap]` (any attribute with that name) excludes a destination member in runtime plans, validation, the generator and BIM001.
+- Generated maps register a typed delegate and an object delegate (`Register(fingerprint, factory, objectFactory)`); the object delegate is used for `Map<T>(object)` when no after-map has to be composed.
 - Projection parameters: closure members are collected once per projection; per call only the matching `parameters` values are read (compiled getters) and replaced. Deliberately no cache per parameter value (low gain, unbounded cardinality).
 
 ## Conventions

@@ -15,5 +15,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\BiUM.BiMapper\BiUM.BiMapper.csproj" />
+    <ProjectReference Include="..\..\src\BiUM.BiMapper.Generators\BiUM.BiMapper.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

@@ -37,9 +37,13 @@ public static class Mappers
         return config;
     }
 
-    public static IMapper CreateBiMapper()
+    public static IMapper CreateBiMapper(bool useGeneratedMaps = false)
     {
-        var configuration = new MapperConfiguration(o => o.AddProfile<BenchmarkProfile>());
+        var configuration = new MapperConfiguration(o =>
+        {
+            o.UseGeneratedMaps = useGeneratedMaps;
+            o.AddProfile<BenchmarkProfile>();
+        });
 
         configuration.AssertConfigurationIsValid();
 
@@ -83,7 +87,7 @@ public static class Mappers
         {
             CreateMap<Order, OrderFlatDto>();
             CreateMap<OrderLine, OrderLineDto>();
-            CreateMap<Order, OrderDto>().ForMember(d => d.Title, o => o.MapFrom(TitleExpression()));
+            CreateMap<Order, OrderDto>().ForMember(d => d.Title, o => o.MapFrom(s => s.Number + "-x"));
         }
     }
 }

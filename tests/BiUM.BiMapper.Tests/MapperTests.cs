@@ -269,11 +269,16 @@ public class MapperTests
     }
 
     [Fact]
-    public void Configuration_validation_compiles_all_maps()
+    public void Configuration_validation_reports_unmapped_destination_members()
     {
         var configuration = new MapperConfiguration(o => o.AddProfile<OrderProfile>());
 
-        configuration.Invoking(c => c.AssertConfigurationIsValid()).Should().NotThrow();
+        var exception = configuration.Invoking(c => c.AssertConfigurationIsValid()).Should().Throw<BiMapperConfigurationException>().Which;
+
+        exception.Errors.Should().HaveCount(3);
+        exception.Errors.Should().Contain(e => e.EndsWith("'Description'"));
+        exception.Errors.Should().Contain(e => e.EndsWith("'AfterMapped'"));
+        exception.Errors.Should().Contain(e => e.EndsWith("'PrivateSet'"));
     }
 
     [Fact]

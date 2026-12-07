@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Dynamic;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -13,16 +14,36 @@ internal enum PlanMode
     Project = 1
 }
 
+internal sealed class PlanState
+{
+    public PlanState(PlanMode mode, ParameterExpression? context, ISet<string>? expansions = null, HashSet<TypePair>? visiting = null)
+    {
+        Mode = mode;
+        Context = context;
+        Expansions = expansions;
+        Visiting = visiting ?? [];
+    }
+
+    public PlanMode Mode { get; }
+
+    public ParameterExpression? Context { get; }
+
+    public ISet<string>? Expansions { get; }
+
+    public HashSet<TypePair> Visiting { get; }
+}
+
 internal sealed class MapPlanBuilder
 {
-    private static readonly ConcurrentDictionary<(Type Type, string Name), MemberInfo[]?> ChainCache = new();
-
     private static readonly MethodInfo ToStringMethod = typeof(object).GetMethod(nameof(ToString), Type.EmptyTypes)!;
     private static readonly MethodInfo ToListHelper = typeof(CollectionHelpers).GetMethod(nameof(CollectionHelpers.ToList))!;
     private static readonly MethodInfo ToArrayHelper = typeof(CollectionHelpers).GetMethod(nameof(CollectionHelpers.ToArray))!;
     private static readonly MethodInfo ToHashSetHelper = typeof(CollectionHelpers).GetMethod(nameof(CollectionHelpers.ToHashSet))!;
     private static readonly MethodInfo ToCollectionHelper = typeof(CollectionHelpers).GetMethod(nameof(CollectionHelpers.ToCollection))!;
     private static readonly MethodInfo ToDictionaryHelper = typeof(CollectionHelpers).GetMethod(nameof(CollectionHelpers.ToDictionary))!;
+    private static readonly MethodInfo MergeIntoHelper = typeof(ObjectConverter).GetMethod(nameof(ObjectConverter.MergeInto))!;
+    private static readonly MethodInfo ObjectConvertMethod = typeof(ObjectConverter).GetMethod(nameof(ObjectConverter.Convert))!;
+    private static readonly MethodInfo DictionaryTryGetMethod = typeof(ObjectConverter).GetMethod(nameof(ObjectConverter.TryGetValue))!;
     private static readonly MethodInfo ParseEnumMethod = typeof(StringParsers).GetMethod(nameof(StringParsers.ParseEnum))!;
     private static readonly MethodInfo ChangeTypeMethod = typeof(StringParsers).GetMethod(nameof(StringParsers.ChangeType))!;
     private static readonly MethodInfo EnumerableSelect = typeof(Enumerable).GetMethods().First(m => m.Name == nameof(Enumerable.Select) && m.GetParameters()[1].ParameterType.GetGenericArguments().Length == 2);
@@ -30,21 +51,40 @@ internal sealed class MapPlanBuilder
     private static readonly MethodInfo EnumerableToArray = typeof(Enumerable).GetMethod(nameof(Enumerable.ToArray))!;
     private static readonly MethodInfo EnumerableToHashSet = typeof(Enumerable).GetMethods().First(m => m.Name == nameof(Enumerable.ToHashSet) && m.GetParameters().Length == 1);
     private static readonly MethodInfo StringIsNullOrEmpty = typeof(string).GetMethod(nameof(string.IsNullOrEmpty), [typeof(string)])!;
+    private static readonly MethodInfo GetServiceMethod = typeof(ResolutionContext).GetMethod(nameof(ResolutionContext.GetService), [typeof(Type)])!;
+    private static readonly MethodInfo TryGetReferenceMethod = typeof(ResolutionContext).GetMethod(nameof(ResolutionContext.TryGetReference))!;
+    private static readonly MethodInfo AddReferenceMethod = typeof(ResolutionContext).GetMethod(nameof(ResolutionContext.AddReference))!;
+    private static readonly MethodInfo EnterMethod = typeof(ResolutionContext).GetMethod(nameof(ResolutionContext.Enter))!;
+    private static readonly MethodInfo ExitMethod = typeof(ResolutionContext).GetMethod(nameof(ResolutionContext.Exit))!;
+    private static readonly PropertyInfo DictionaryIndexer = typeof(IDictionary<string, object?>).GetProperty("Item")!;
 
     private readonly Mapper _mapper;
     private readonly MapperConfiguration _configuration;
+    private readonly MapperConfigurationOptions _options;
+    private readonly NameMatcher _matcher;
+    private readonly ConcurrentDictionary<TypePair, bool> _requiresContext = new();
+    private readonly ConcurrentDictionary<Type, bool> _cyclic = new();
 
     public MapPlanBuilder(Mapper mapper)
     {
         _mapper = mapper;
         _configuration = mapper.Configuration;
+        _options = _configuration.Options;
+        _matcher = new NameMatcher(_options);
     }
+
+    public bool CanUseGeneratedMaps =>
+        _matcher.IsDefault &&
+        _options.AllowNullDestinationValues &&
+        !_options.AllowNullCollections &&
+        _options.ValueTransformers.Count == 0 &&
+        _options.GlobalAfterMaps.Count == 0;
 
     public Type? FindConfiguredSource(Type runtimeSourceType, Type destinationType)
     {
         for (var type = runtimeSourceType; type is not null; type = type.BaseType)
         {
-            if (_configuration.TypeMaps.ContainsKey(new TypePair(type, destinationType)))
+            if (_configuration.TryGetTypeMap(new TypePair(type, destinationType), out _))
             {
                 return type;
             }
@@ -52,7 +92,7 @@ internal sealed class MapPlanBuilder
 
         foreach (var @interface in runtimeSourceType.GetInterfaces())
         {
-            if (_configuration.TypeMaps.ContainsKey(new TypePair(@interface, destinationType)))
+            if (_configuration.TryGetTypeMap(new TypePair(@interface, destinationType), out _))
             {
                 return @interface;
             }
@@ -61,43 +101,200 @@ internal sealed class MapPlanBuilder
         return null;
     }
 
-    public LambdaExpression BuildMap(TypePair pair)
+    public bool RequiresContext(TypePair pair)
+    {
+        return _requiresContext.GetOrAdd(pair, static (key, builder) =>
+        {
+            builder._configuration.TryGetTypeMap(key, out var typeMap);
+
+            if (typeMap is null)
+            {
+                return !TypeInfoCache.IsSimple(key.Destination) && builder.IsCyclic(key.Destination);
+            }
+
+            return typeMap.ConverterType is not null ||
+                   typeMap.MaxDepth > 0 ||
+                   (typeMap.PreserveReferences ?? builder.IsCyclic(key.Destination)) ||
+                   typeMap.Members.Values.Any(m => m.RequiresContext);
+        }, this);
+    }
+
+    public bool UsesPreserveReferences(TypePair pair, TypeMapConfig? typeMap)
+    {
+        if (typeMap is null)
+        {
+            return !TypeInfoCache.IsSimple(pair.Destination) && IsCyclic(pair.Destination);
+        }
+
+        return typeMap.PreserveReferences ?? IsCyclic(pair.Destination);
+    }
+
+    public LambdaExpression BuildMap(TypePair pair, bool withContext)
     {
         var source = Expression.Parameter(pair.Source, "source");
         var destination = Expression.Parameter(pair.Destination, "destination");
-        var delegateType = typeof(Func<,,>).MakeGenericType(pair.Source, pair.Destination, pair.Destination);
+        var context = withContext ? Expression.Parameter(typeof(ResolutionContext), "context") : null;
 
-        _configuration.TypeMaps.TryGetValue(pair, out var typeMap);
+        var state = new PlanState(PlanMode.Map, context);
 
-        if (typeMap is null && IsCollectionPair(pair.Source, pair.Destination))
+        state.Visiting.Add(pair);
+
+        var body = BuildMapBody(source, destination, pair, state);
+
+        if (context is null)
         {
-            return Expression.Lambda(delegateType, ConvertValue(source, pair.Destination, null, PlanMode.Map, [pair]), source, destination);
+            return Expression.Lambda(typeof(Func<,,>).MakeGenericType(pair.Source, pair.Destination, pair.Destination), body, source, destination);
         }
 
-        EnsureMapAllowed(pair, typeMap);
-
-        return Expression.Lambda(delegateType, BuildMapBlock(source, destination, pair, typeMap, [pair]), source, destination);
+        return Expression.Lambda(
+            typeof(Func<,,,>).MakeGenericType(pair.Source, pair.Destination, typeof(ResolutionContext), pair.Destination),
+            body,
+            source,
+            destination,
+            context);
     }
 
     public LambdaExpression BuildObjectMap(TypePair pair)
     {
         var source = Expression.Parameter(typeof(object), "source");
-        var typedSource = Expression.Convert(source, pair.Source);
-        var delegateType = typeof(Func<,>).MakeGenericType(typeof(object), pair.Destination);
+        var state = new PlanState(PlanMode.Map, null);
 
-        _configuration.TypeMaps.TryGetValue(pair, out var typeMap);
+        state.Visiting.Add(pair);
 
-        if (typeMap is null && IsCollectionPair(pair.Source, pair.Destination))
+        var body = BuildMapBody(Expression.Convert(source, pair.Source), Expression.Default(pair.Destination), pair, state);
+
+        return Expression.Lambda(typeof(Func<,>).MakeGenericType(typeof(object), pair.Destination), body, source);
+    }
+
+    public LambdaExpression? BuildAfterMapAction(TypePair pair)
+    {
+        _configuration.TryGetTypeMap(pair, out var typeMap);
+
+        if (typeMap is null)
         {
-            return Expression.Lambda(delegateType, ConvertValue(typedSource, pair.Destination, null, PlanMode.Map, [pair]), source);
+            return null;
+        }
+
+        var source = Expression.Parameter(pair.Source, "source");
+        var destination = Expression.Parameter(pair.Destination, "destination");
+        var body = new List<Expression>();
+
+        AddAfterMaps(body, pair, typeMap, source, destination);
+
+        if (body.Count == 0)
+        {
+            return null;
+        }
+
+        return Expression.Lambda(typeof(Action<,>).MakeGenericType(pair.Source, pair.Destination), Expression.Block(body), source, destination);
+    }
+
+    public LambdaExpression BuildProjection(TypePair pair, ISet<string>? expansions)
+    {
+        var source = Expression.Parameter(pair.Source, "source");
+        var state = new PlanState(PlanMode.Project, null, expansions);
+
+        state.Visiting.Add(pair);
+
+        _configuration.TryGetTypeMap(pair, out var typeMap);
+
+        var body = BuildProjectionBody(source, pair.Destination, typeMap, state);
+
+        return Expression.Lambda(typeof(Func<,>).MakeGenericType(pair.Source, pair.Destination), body, source);
+    }
+
+    public IEnumerable<string> GetUnmappedMembers(TypePair pair, TypeMapConfig typeMap)
+    {
+        if (typeMap.ConvertUsingExpression is not null || typeMap.ConverterType is not null || typeMap.MemberList == MemberList.None)
+        {
+            yield break;
+        }
+
+        var source = Expression.Parameter(pair.Source, "source");
+
+        if (typeMap.MemberList == MemberList.Source)
+        {
+            var destinationNames = TypeInfoCache.GetWritableMembers(pair.Destination).Select(m => m.Name).ToList();
+
+            foreach (var sourceMember in TypeInfoCache.GetReadableMembers(pair.Source).Values)
+            {
+                if (!destinationNames.Any(d => d.StartsWith(sourceMember.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    yield return sourceMember.Name;
+                }
+            }
+
+            yield break;
+        }
+
+        var constructorMembers = GetConstructorMemberNames(pair, typeMap);
+
+        foreach (var member in TypeInfoCache.GetWritableMembers(pair.Destination))
+        {
+            if (!_matcher.ShouldMapDestination(member) || constructorMembers.Contains(member.Name))
+            {
+                continue;
+            }
+
+            var config = GetMemberConfig(typeMap, member);
+
+            if (config is not null && (config.Ignore || config.SourceExpression is not null || config.SourceMemberName is not null || config.RequiresContext))
+            {
+                continue;
+            }
+
+            if (typeMap.Paths.Any(p => string.Equals(p.Chain[0].Name, member.Name, StringComparison.OrdinalIgnoreCase)))
+            {
+                continue;
+            }
+
+            if (ResolveByName(source, member.Name, typeMap, new PlanState(PlanMode.Project, null)) is not null)
+            {
+                continue;
+            }
+
+            if (typeMap.ReverseMapFromConfig && CanUnflatten(pair.Source, member))
+            {
+                continue;
+            }
+
+            yield return member.Name;
+        }
+    }
+
+    private HashSet<string> GetConstructorMemberNames(TypePair pair, TypeMapConfig typeMap)
+    {
+        try
+        {
+            BuildConstruction(Expression.Parameter(pair.Source, "source"), pair.Destination, typeMap, new PlanState(PlanMode.Project, null), out var members);
+
+            return members;
+        }
+        catch (BiMapperException)
+        {
+            return [];
+        }
+    }
+
+    private Expression BuildMapBody(Expression sourceValue, Expression destinationValue, TypePair pair, PlanState state)
+    {
+        _configuration.TryGetTypeMap(pair, out var typeMap);
+
+        var isDictionaryPair =
+            (IsStringObjectDictionary(pair.Source) && IsComplexObject(pair.Destination)) ||
+            (IsComplexObject(pair.Source) && IsStringObjectDictionaryTarget(pair.Destination));
+
+        if (typeMap is null && (isDictionaryPair || IsCollectionPair(pair.Source, pair.Destination)))
+        {
+            return ConvertValue(sourceValue, pair.Destination, destinationValue is DefaultExpression ? null : destinationValue, state, null);
         }
 
         EnsureMapAllowed(pair, typeMap);
 
-        return Expression.Lambda(delegateType, BuildMapBlock(typedSource, Expression.Default(pair.Destination), pair, typeMap, [pair]), source);
+        return BuildMapBlock(sourceValue, destinationValue, pair, typeMap, state);
     }
 
-    private Expression BuildMapBlock(Expression sourceValue, Expression destinationValue, TypePair pair, TypeMapConfig? typeMap, HashSet<TypePair> visiting)
+    private Expression BuildMapBlock(Expression sourceValue, Expression destinationValue, TypePair pair, TypeMapConfig? typeMap, PlanState state)
     {
         var variables = new List<ParameterExpression>();
         var body = new List<Expression>();
@@ -117,59 +314,128 @@ internal sealed class MapPlanBuilder
 
         if (CanBeNull(pair.Source))
         {
+            Expression nullResult = Expression.Default(pair.Destination);
+
+            if (!_options.AllowNullDestinationValues && !pair.Destination.IsValueType && pair.Destination.GetConstructor(Type.EmptyTypes) is not null)
+            {
+                nullResult = Expression.New(pair.Destination);
+            }
+
             body.Add(Expression.IfThen(
                 Expression.Equal(source, Expression.Constant(null, pair.Source)),
-                Expression.Return(returnLabel, Expression.Default(pair.Destination))));
+                Expression.Return(returnLabel, nullResult)));
         }
 
-        var construction = BuildConstruction(source, pair.Destination, typeMap, PlanMode.Map, visiting, out var constructorMembers);
+        if (typeMap is not null)
+        {
+            foreach (var include in typeMap.Includes.OrderByDescending(i => InheritanceDepth(i.Source)))
+            {
+                var derivedDestination = Expression.TypeAs(destinationValue, include.Destination);
+
+                body.Add(Expression.IfThen(
+                    Expression.TypeIs(source, include.Source),
+                    Expression.Return(
+                        returnLabel,
+                        Expression.Convert(
+                            EntryCall(Expression.Convert(source, include.Source), include, derivedDestination, state),
+                            pair.Destination))));
+            }
+
+            if (typeMap.ConvertUsingExpression is not null)
+            {
+                body.Add(Expression.Return(returnLabel, ParameterReplacer.Replace(typeMap.ConvertUsingExpression, source)));
+                body.Add(Expression.Label(returnLabel, Expression.Default(pair.Destination)));
+
+                return Expression.Block(pair.Destination, variables, body);
+            }
+
+            if (typeMap.ConverterType is not null && state.Context is not null)
+            {
+                var converterInterface = typeof(ITypeConverter<,>).MakeGenericType(pair.Source, pair.Destination);
+                var converter = Expression.Convert(Expression.Call(state.Context, GetServiceMethod, Expression.Constant(typeMap.ConverterType)), converterInterface);
+
+                body.Add(Expression.Return(
+                    returnLabel,
+                    Expression.Call(converter, converterInterface.GetMethod("Convert")!, source, EnsureType(destinationValue, pair.Destination), state.Context)));
+                body.Add(Expression.Label(returnLabel, Expression.Default(pair.Destination)));
+
+                return Expression.Block(pair.Destination, variables, body);
+            }
+        }
+
+        var preserveReferences = state.Context is not null && !pair.Source.IsValueType && UsesPreserveReferences(pair, typeMap);
+
+        if (preserveReferences)
+        {
+            var cached = Expression.Variable(typeof(object), "cached");
+
+            variables.Add(cached);
+            body.Add(Expression.IfThen(
+                Expression.Call(state.Context!, TryGetReferenceMethod, source, Expression.Constant(pair.Destination), cached),
+                Expression.Return(returnLabel, Expression.Convert(cached, pair.Destination))));
+        }
+
+        var maxDepth = typeMap?.MaxDepth ?? 0;
+
+        if (maxDepth > 0 && state.Context is not null)
+        {
+            body.Add(Expression.IfThen(
+                Expression.Not(Expression.Call(state.Context, EnterMethod, Expression.Constant(maxDepth))),
+                Expression.Block(
+                    Expression.Call(state.Context, ExitMethod),
+                    Expression.Return(returnLabel, Expression.Default(pair.Destination)))));
+        }
+
+        var construction = BuildConstruction(source, pair.Destination, typeMap, state, out var constructorMembers);
 
         body.Add(Expression.Assign(
             result,
             pair.Destination.IsValueType || destinationValue is DefaultExpression ? construction : Expression.Coalesce(destinationValue, construction)));
 
-        foreach (var member in TypeInfoCache.GetWritableMembers(pair.Destination))
+        if (preserveReferences)
         {
-            if (constructorMembers.Contains(member.Name))
-            {
-                continue;
-            }
-
-            var value = ResolveMemberValue(source, member, typeMap, PlanMode.Map);
-
-            if (value is null)
-            {
-                continue;
-            }
-
-            var memberType = TypeInfoCache.GetMemberType(member);
-            var memberAccess = Expression.MakeMemberAccess(result, member);
-            var existing = !TypeInfoCache.IsSimple(memberType) && CanRead(member) ? memberAccess : null;
-
-            body.Add(Expression.Assign(memberAccess, ConvertValue(value, memberType, existing, PlanMode.Map, visiting)));
+            body.Add(Expression.Call(state.Context!, AddReferenceMethod, source, Expression.Constant(pair.Destination), Expression.Convert(result, typeof(object))));
         }
 
         if (typeMap is not null)
         {
-            foreach (var factory in _configuration.GlobalAfterMapExpressions)
+            foreach (var beforeMap in typeMap.BeforeMaps)
             {
-                var afterMapExpression = factory(pair.Source, pair.Destination);
-
-                if (afterMapExpression is null)
-                {
-                    continue;
-                }
-
-                body.Add(ParameterReplacer.Replace(afterMapExpression, source, result));
+                body.Add(Expression.Invoke(Expression.Constant(beforeMap), Expression.Convert(source, typeof(object)), Expression.Convert(result, typeof(object))));
             }
         }
 
-        foreach (var afterMap in GetAfterMaps(pair, typeMap))
+        foreach (var member in TypeInfoCache.GetWritableMembers(pair.Destination))
         {
-            body.Add(Expression.Invoke(
-                Expression.Constant(afterMap),
-                Expression.Convert(source, typeof(object)),
-                Expression.Convert(result, typeof(object))));
+            if (constructorMembers.Contains(member.Name) || !_matcher.ShouldMapDestination(member))
+            {
+                continue;
+            }
+
+            var assignment = BuildMemberAssignment(source, result, member, pair, typeMap, state);
+
+            if (assignment is not null)
+            {
+                body.Add(assignment);
+            }
+        }
+
+        if (typeMap is not null)
+        {
+            foreach (var path in typeMap.Paths)
+            {
+                if (!path.Ignore && path.SourceExpression is not null)
+                {
+                    body.Add(BuildPathAssignment(source, result, path, state));
+                }
+            }
+
+            AddAfterMaps(body, pair, typeMap, source, result);
+        }
+
+        if (maxDepth > 0 && state.Context is not null)
+        {
+            body.Add(Expression.Call(state.Context, ExitMethod));
         }
 
         body.Add(Expression.Label(returnLabel, result));
@@ -177,96 +443,257 @@ internal sealed class MapPlanBuilder
         return Expression.Block(pair.Destination, variables, body);
     }
 
-    public LambdaExpression BuildProjection(TypePair pair)
+    private void AddAfterMaps(List<Expression> body, TypePair pair, TypeMapConfig typeMap, Expression source, Expression result)
     {
-        var source = Expression.Parameter(pair.Source, "source");
-        var visiting = new HashSet<TypePair> { pair };
-
-        _configuration.TypeMaps.TryGetValue(pair, out var typeMap);
-
-        var body = BuildProjectionBody(source, pair.Destination, typeMap, visiting);
-
-        return Expression.Lambda(typeof(Func<,>).MakeGenericType(pair.Source, pair.Destination), body, source);
-    }
-
-    private Expression BuildProjectionBody(Expression source, Type destinationType, TypeMapConfig? typeMap, HashSet<TypePair> visiting)
-    {
-        EnsureMapAllowed(new TypePair(source.Type, destinationType), typeMap);
-
-        var construction = BuildConstruction(source, destinationType, typeMap, PlanMode.Project, visiting, out var constructorMembers);
-
-        if (construction is not NewExpression newExpression)
+        foreach (var factory in _configuration.GlobalAfterMapExpressions)
         {
-            return construction;
+            var afterMapExpression = factory(pair.Source, pair.Destination);
+
+            if (afterMapExpression is not null)
+            {
+                body.Add(ParameterReplacer.Replace(afterMapExpression, source, result));
+            }
         }
 
-        var bindings = new List<MemberBinding>();
-
-        foreach (var member in TypeInfoCache.GetWritableMembers(destinationType))
+        foreach (var (predicate, afterMap) in _configuration.GlobalAfterMaps)
         {
-            if (constructorMembers.Contains(member.Name))
+            if (predicate(pair.Source, pair.Destination))
             {
-                continue;
+                body.Add(Expression.Invoke(Expression.Constant(afterMap), Expression.Convert(source, typeof(object)), Expression.Convert(result, typeof(object))));
             }
-
-            var value = ResolveMemberValue(source, member, typeMap, PlanMode.Project);
-
-            if (value is null)
-            {
-                continue;
-            }
-
-            Expression converted;
-
-            try
-            {
-                converted = ConvertValue(value, TypeInfoCache.GetMemberType(member), null, PlanMode.Project, visiting);
-            }
-            catch (BiMapperException)
-            {
-                continue;
-            }
-
-            bindings.Add(Expression.Bind(member, converted));
         }
 
-        return bindings.Count == 0 ? newExpression : Expression.MemberInit(newExpression, bindings);
-    }
-
-    private static Expression? ResolveMemberValue(Expression source, MemberInfo member, TypeMapConfig? typeMap, PlanMode mode)
-    {
-        if (typeMap is not null && typeMap.Members.TryGetValue(member.Name, out var memberConfig))
+        foreach (var afterMap in typeMap.AfterMaps)
         {
-            if (memberConfig.Ignore || memberConfig.SourceExpression is null)
-            {
-                return null;
-            }
-
-            var mapped = ParameterReplacer.Replace(memberConfig.SourceExpression, source);
-
-            if (mode == PlanMode.Project)
-            {
-                return mapped;
-            }
-
-            var nullSafe = NullSafeVisitor.Apply(mapped, source);
-
-            return Expression.TryCatch(nullSafe, Expression.Catch(typeof(NullReferenceException), Expression.Default(nullSafe.Type)));
+            body.Add(Expression.Invoke(Expression.Constant(afterMap), Expression.Convert(source, typeof(object)), Expression.Convert(result, typeof(object))));
         }
-
-        return ResolveByName(source, member.Name, mode);
     }
 
-    private static Expression? ResolveByName(Expression source, string name, PlanMode mode)
+    private Expression? BuildMemberAssignment(ParameterExpression source, ParameterExpression result, MemberInfo member, TypePair pair, TypeMapConfig? typeMap, PlanState state)
     {
-        var chain = ChainCache.GetOrAdd((source.Type, name), static key => ResolveChain(key.Type, key.Name, 0));
+        var config = GetMemberConfig(typeMap, member);
 
-        if (chain is null)
+        if (config?.Ignore == true)
         {
             return null;
         }
 
-        return BuildChainAccess(source, chain, 0, mode);
+        var memberType = TypeInfoCache.GetMemberType(member);
+        var memberAccess = Expression.MakeMemberAccess(result, member);
+        var canRead = CanRead(member);
+        Expression? converted;
+
+        if (config?.ContextResolver is not null)
+        {
+            if (state.Context is null)
+            {
+                return null;
+            }
+
+            converted = Expression.Invoke(
+                Expression.Constant(config.ContextResolver),
+                source,
+                result,
+                canRead ? memberAccess : Expression.Default(memberType),
+                state.Context);
+        }
+        else if (config?.ResolverType is not null)
+        {
+            if (state.Context is null)
+            {
+                return null;
+            }
+
+            converted = BuildResolverCall(source, result, memberAccess, memberType, canRead, config, state.Context);
+        }
+        else if (config?.ValueConverterType is not null && config.ValueConverterSourceMember is not null)
+        {
+            if (state.Context is null)
+            {
+                return null;
+            }
+
+            var sourceMember = InlineMapFrom(config.ValueConverterSourceMember, source, state);
+            var converterInterface = typeof(IValueConverter<,>).MakeGenericType(sourceMember.Type, memberType);
+            var converter = Expression.Convert(Expression.Call(state.Context, GetServiceMethod, Expression.Constant(config.ValueConverterType)), converterInterface);
+
+            converted = Expression.Call(converter, converterInterface.GetMethod("Convert")!, sourceMember, state.Context);
+        }
+        else
+        {
+            var value = ResolveSourceValue(source, member, typeMap, config, state);
+
+            if (value is null)
+            {
+                if (typeMap?.ReverseMapFromConfig == true)
+                {
+                    return BuildUnflattenAssignment(source, result, member, state);
+                }
+
+                return null;
+            }
+
+            var existing = (config?.UseDestinationValue == true || !TypeInfoCache.IsSimple(memberType)) && canRead ? memberAccess : null;
+
+            if (config?.UseDestinationValue == true && existing is not null && TryBuildMergeInto(value, existing, memberType, out var merged))
+            {
+                converted = merged;
+            }
+            else
+            {
+                converted = ConvertValue(value, memberType, existing, state, typeMap);
+            }
+
+            if (config?.HasNullSubstitute == true && CanBeNull(value.Type))
+            {
+                converted = Expression.Condition(
+                    Expression.Equal(value, Expression.Constant(null, value.Type)),
+                    Expression.Convert(Expression.Constant(config.NullSubstitute, typeof(object)), memberType),
+                    converted);
+            }
+        }
+
+        converted = ApplyTransforms(converted, memberType, typeMap);
+
+        Expression assignment = Expression.Assign(memberAccess, EnsureType(converted, memberType));
+
+        if (config?.Condition is not null)
+        {
+            assignment = Expression.IfThen(InlineCondition(config.Condition, source, result), assignment);
+        }
+
+        if (config?.PreCondition is not null)
+        {
+            assignment = Expression.IfThen(ParameterReplacer.Replace(config.PreCondition, source), assignment);
+        }
+
+        return assignment;
+    }
+
+    private static Expression InlineCondition(LambdaExpression condition, Expression source, Expression result)
+    {
+        return condition.Parameters.Count == 1
+            ? ParameterReplacer.Replace(condition, source)
+            : ParameterReplacer.Replace(condition, source, result);
+    }
+
+    private static Expression BuildResolverCall(
+        Expression source,
+        Expression result,
+        Expression memberAccess,
+        Type memberType,
+        bool canRead,
+        MemberConfig config,
+        ParameterExpression context)
+    {
+        var resolverType = config.ResolverType!;
+        var currentValue = canRead ? memberAccess : Expression.Default(memberType);
+
+        if (config.ResolverSourceMember is not null)
+        {
+            var sourceMember = ParameterReplacer.Replace(config.ResolverSourceMember, source);
+            var memberResolver = resolverType.GetInterfaces().First(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IMemberValueResolver<,,,>));
+            var instance = Expression.Convert(Expression.Call(context, GetServiceMethod, Expression.Constant(resolverType)), memberResolver);
+            var arguments = memberResolver.GetGenericArguments();
+
+            return Expression.Call(
+                instance,
+                memberResolver.GetMethod("Resolve")!,
+                EnsureType(source, arguments[0]),
+                EnsureType(result, arguments[1]),
+                EnsureType(sourceMember, arguments[2]),
+                EnsureType(currentValue, arguments[3]),
+                context);
+        }
+
+        var valueResolver = resolverType.GetInterfaces().First(i => i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IValueResolver<,,>));
+        var resolver = Expression.Convert(Expression.Call(context, GetServiceMethod, Expression.Constant(resolverType)), valueResolver);
+        var resolverArguments = valueResolver.GetGenericArguments();
+
+        return Expression.Call(
+            resolver,
+            valueResolver.GetMethod("Resolve")!,
+            EnsureType(source, resolverArguments[0]),
+            EnsureType(result, resolverArguments[1]),
+            EnsureType(currentValue, resolverArguments[2]),
+            context);
+    }
+
+    private Expression? ResolveSourceValue(Expression source, MemberInfo member, TypeMapConfig? typeMap, MemberConfig? config, PlanState state)
+    {
+        if (config?.SourceExpression is not null)
+        {
+            return InlineMapFrom(config.SourceExpression, source, state);
+        }
+
+        if (config?.SourceMemberName is not null)
+        {
+            return ResolveByName(source, config.SourceMemberName, typeMap, state);
+        }
+
+        return ResolveByName(source, member.Name, typeMap, state);
+    }
+
+    private static Expression InlineMapFrom(LambdaExpression lambda, Expression source, PlanState state)
+    {
+        var mapped = ParameterReplacer.Replace(lambda, source);
+
+        if (state.Mode == PlanMode.Project)
+        {
+            return mapped;
+        }
+
+        var nullSafe = NullSafeVisitor.Apply(mapped, source);
+
+        return Expression.TryCatch(nullSafe, Expression.Catch(typeof(NullReferenceException), Expression.Default(nullSafe.Type)));
+    }
+
+    private Expression? ResolveByName(Expression source, string name, TypeMapConfig? typeMap, PlanState state)
+    {
+        if (IsStringObjectDictionary(source.Type))
+        {
+            return null;
+        }
+
+        var chain = _matcher.ResolveChain(source.Type, name);
+
+        if (chain is not null)
+        {
+            return BuildChainAccess(source, chain, 0, state.Mode);
+        }
+
+        if (typeMap is null)
+        {
+            return null;
+        }
+
+        foreach (var includeMember in typeMap.IncludeMembers)
+        {
+            var child = ParameterReplacer.Replace(includeMember, source);
+
+            if (child is UnaryExpression { NodeType: ExpressionType.Convert } unary && unary.Type == typeof(object))
+            {
+                child = unary.Operand;
+            }
+
+            var childChain = _matcher.ResolveChain(child.Type, name);
+
+            if (childChain is null)
+            {
+                continue;
+            }
+
+            var access = BuildChainAccess(child, childChain, 0, state.Mode);
+
+            if (state.Mode == PlanMode.Project || !CanBeNull(child.Type))
+            {
+                return access;
+            }
+
+            return Expression.Condition(Expression.Equal(child, Expression.Constant(null, child.Type)), Expression.Default(access.Type), access);
+        }
+
+        return null;
     }
 
     private static Expression BuildChainAccess(Expression current, MemberInfo[] chain, int index, PlanMode mode)
@@ -291,54 +718,210 @@ internal sealed class MapPlanBuilder
             inner);
     }
 
-    private static MemberInfo[]? ResolveChain(Type type, string name, int depth)
+    private static bool CanUnflatten(Type sourceType, MemberInfo member)
     {
-        var members = TypeInfoCache.GetReadableMembers(type);
+        var memberType = TypeInfoCache.GetMemberType(member);
 
-        if (members.TryGetValue(name, out var direct))
+        if (TypeInfoCache.IsSimple(memberType) || TypeInfoCache.GetEnumerableElementType(memberType) is not null)
         {
-            return [direct];
+            return false;
         }
 
-        if (depth >= 4)
+        var sourceMembers = TypeInfoCache.GetReadableMembers(sourceType);
+
+        return TypeInfoCache.GetWritableMembers(memberType).Any(m => sourceMembers.ContainsKey(member.Name + m.Name));
+    }
+
+    private Expression? BuildUnflattenAssignment(ParameterExpression source, ParameterExpression result, MemberInfo member, PlanState state)
+    {
+        if (state.Mode != PlanMode.Map || !CanUnflatten(source.Type, member))
         {
             return null;
         }
 
-        foreach (var member in TypeInfoCache.GetReadableMembersByNameLength(type))
+        var memberType = TypeInfoCache.GetMemberType(member);
+        var parameterless = memberType.GetConstructor(Type.EmptyTypes);
+
+        if (parameterless is null)
         {
-            if (name.Length <= member.Name.Length || !name.StartsWith(member.Name, StringComparison.OrdinalIgnoreCase))
+            return null;
+        }
+
+        var nested = Expression.Variable(memberType, "unflattened");
+        var memberAccess = Expression.MakeMemberAccess(result, member);
+        var sourceMembers = TypeInfoCache.GetReadableMembers(source.Type);
+        var statements = new List<Expression>
+        {
+            Expression.Assign(nested, CanRead(member) ? Expression.Coalesce(memberAccess, Expression.New(parameterless)) : Expression.New(parameterless))
+        };
+
+        foreach (var nestedMember in TypeInfoCache.GetWritableMembers(memberType))
+        {
+            if (!sourceMembers.TryGetValue(member.Name + nestedMember.Name, out var sourceMember))
+            {
+                continue;
+            }
+
+            statements.Add(Expression.Assign(
+                Expression.MakeMemberAccess(nested, nestedMember),
+                EnsureType(ConvertValue(Expression.MakeMemberAccess(source, sourceMember), TypeInfoCache.GetMemberType(nestedMember), null, state, null), TypeInfoCache.GetMemberType(nestedMember))));
+        }
+
+        statements.Add(Expression.Assign(memberAccess, nested));
+
+        return Expression.Block([nested], statements);
+    }
+
+    private Expression BuildPathAssignment(ParameterExpression source, ParameterExpression result, PathConfig path, PlanState state)
+    {
+        var statements = new List<Expression>();
+        Expression current = result;
+
+        for (var i = 0; i < path.Chain.Count - 1; i++)
+        {
+            var link = path.Chain[i];
+            var linkType = TypeInfoCache.GetMemberType(link);
+            var access = Expression.MakeMemberAccess(current, link);
+            var constructor = linkType.GetConstructor(Type.EmptyTypes)
+                ?? throw new BiMapperException($"Path member '{path.Key}' needs a parameterless constructor on {linkType.FullName}.");
+
+            statements.Add(Expression.IfThen(Expression.Equal(access, Expression.Constant(null, linkType)), Expression.Assign(access, Expression.New(constructor))));
+
+            current = access;
+        }
+
+        var last = path.Chain[^1];
+        var lastType = TypeInfoCache.GetMemberType(last);
+        var value = InlineMapFrom(path.SourceExpression!, source, state);
+
+        statements.Add(Expression.Assign(Expression.MakeMemberAccess(current, last), EnsureType(ConvertValue(value, lastType, null, state, null), lastType)));
+
+        return Expression.Block(statements);
+    }
+
+    private Expression BuildProjectionBody(Expression source, Type destinationType, TypeMapConfig? typeMap, PlanState state)
+    {
+        EnsureMapAllowed(new TypePair(source.Type, destinationType), typeMap);
+
+        if (typeMap?.ConvertUsingExpression is not null)
+        {
+            return ParameterReplacer.Replace(typeMap.ConvertUsingExpression, source);
+        }
+
+        var construction = BuildConstruction(source, destinationType, typeMap, state, out var constructorMembers);
+        NewExpression newExpression;
+        var bindings = new List<MemberBinding>();
+
+        if (construction is NewExpression constructed)
+        {
+            newExpression = constructed;
+        }
+        else if (construction is MemberInitExpression memberInit)
+        {
+            newExpression = memberInit.NewExpression;
+            bindings.AddRange(memberInit.Bindings);
+        }
+        else
+        {
+            return construction;
+        }
+
+        foreach (var member in TypeInfoCache.GetWritableMembers(destinationType))
+        {
+            if (constructorMembers.Contains(member.Name) || !_matcher.ShouldMapDestination(member) || bindings.Any(b => b.Member.Name == member.Name))
+            {
+                continue;
+            }
+
+            var config = GetMemberConfig(typeMap, member);
+
+            if (config?.Ignore == true || config?.RequiresContext == true)
+            {
+                continue;
+            }
+
+            if (config?.ExplicitExpansion == true && (state.Expansions is null || !state.Expansions.Contains(member.Name)))
+            {
+                continue;
+            }
+
+            var value = ResolveSourceValue(source, member, typeMap, config, state);
+
+            if (value is null)
             {
                 continue;
             }
 
             var memberType = TypeInfoCache.GetMemberType(member);
+            Expression converted;
 
-            if (TypeInfoCache.IsSimple(memberType) && memberType != typeof(string))
+            try
+            {
+                converted = EnsureType(ConvertValue(value, memberType, null, state, typeMap), memberType);
+            }
+            catch (BiMapperException)
             {
                 continue;
             }
 
-            var rest = ResolveChain(memberType, name[member.Name.Length..], depth + 1);
-
-            if (rest is not null)
+            if (config?.HasNullSubstitute == true && CanBeNull(value.Type))
             {
-                return [member, .. rest];
+                converted = Expression.Condition(
+                    Expression.Equal(value, Expression.Constant(null, value.Type)),
+                    Expression.Convert(Expression.Constant(config.NullSubstitute, typeof(object)), memberType),
+                    converted);
             }
+
+            converted = EnsureType(ApplyTransforms(converted, memberType, typeMap), memberType);
+
+            var condition = config?.PreCondition is not null
+                ? ParameterReplacer.Replace(config.PreCondition, source)
+                : config?.Condition is { Parameters.Count: 1 }
+                    ? ParameterReplacer.Replace(config.Condition, source)
+                    : null;
+
+            if (condition is not null)
+            {
+                converted = Expression.Condition(condition, converted, Expression.Default(memberType));
+            }
+
+            bindings.Add(Expression.Bind(member, converted));
         }
 
-        return null;
+        Expression body = bindings.Count == 0 ? newExpression : Expression.MemberInit(newExpression, bindings);
+
+        if (typeMap is null)
+        {
+            return body;
+        }
+
+        foreach (var include in typeMap.Includes.OrderBy(i => InheritanceDepth(i.Source)))
+        {
+            if (!state.Visiting.Add(include))
+            {
+                continue;
+            }
+
+            _configuration.TryGetTypeMap(include, out var derivedMap);
+
+            var derivedBody = BuildProjectionBody(Expression.Convert(source, include.Source), include.Destination, derivedMap, state);
+
+            state.Visiting.Remove(include);
+
+            body = Expression.Condition(Expression.TypeIs(source, include.Source), Expression.Convert(derivedBody, destinationType), body);
+        }
+
+        return body;
     }
 
-    private Expression BuildConstruction(
-        Expression source,
-        Type destinationType,
-        TypeMapConfig? typeMap,
-        PlanMode mode,
-        HashSet<TypePair>? visiting,
-        out HashSet<string> constructorMembers)
+    private Expression BuildConstruction(Expression source, Type destinationType, TypeMapConfig? typeMap, PlanState state, out HashSet<string> constructorMembers)
     {
         constructorMembers = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (typeMap?.ConstructUsingExpression is not null)
+        {
+            return ParameterReplacer.Replace(typeMap.ConstructUsingExpression, source);
+        }
 
         if (destinationType.IsAbstract || destinationType.IsInterface)
         {
@@ -358,14 +941,14 @@ internal sealed class MapPlanBuilder
 
             foreach (var parameter in constructor.GetParameters())
             {
-                var value = ResolveConstructorArgument(source, parameter, typeMap, mode);
+                var value = ResolveConstructorArgument(source, parameter, typeMap, state);
 
                 if (value is null)
                 {
                     break;
                 }
 
-                arguments.Add(ConvertValue(value, parameter.ParameterType, null, mode, visiting));
+                arguments.Add(EnsureType(ConvertValue(value, parameter.ParameterType, null, state, typeMap), parameter.ParameterType));
             }
 
             if (arguments.Count != constructor.GetParameters().Length)
@@ -384,24 +967,30 @@ internal sealed class MapPlanBuilder
         throw new BiMapperException($"No usable constructor found for {destinationType.FullName}.");
     }
 
-    private static Expression? ResolveConstructorArgument(Expression source, ParameterInfo parameter, TypeMapConfig? typeMap, PlanMode mode)
+    private Expression? ResolveConstructorArgument(Expression source, ParameterInfo parameter, TypeMapConfig? typeMap, PlanState state)
     {
         if (parameter.Name is null)
         {
             return null;
         }
 
-        if (typeMap is not null && typeMap.Members.TryGetValue(parameter.Name, out var memberConfig))
+        if (typeMap is not null && typeMap.ConstructorParameters.TryGetValue(parameter.Name, out var parameterSource))
         {
-            return ResolveMemberValue(source, memberConfig.Member, typeMap, mode);
+            return InlineMapFrom(parameterSource, source, state);
         }
 
-        return ResolveByName(source, parameter.Name, mode);
+        if (typeMap is not null && typeMap.Members.TryGetValue(parameter.Name, out var memberConfig) && !memberConfig.Ignore)
+        {
+            return ResolveSourceValue(source, memberConfig.Member, typeMap, memberConfig, state);
+        }
+
+        return ResolveByName(source, parameter.Name, typeMap, state);
     }
 
-    private Expression ConvertValue(Expression value, Type destinationType, Expression? existing, PlanMode mode, HashSet<TypePair>? visiting)
+    private Expression ConvertValue(Expression value, Type destinationType, Expression? existing, PlanState state, TypeMapConfig? owner)
     {
         var sourceType = value.Type;
+        var mode = state.Mode;
 
         if (sourceType == destinationType && TypeInfoCache.IsSimple(sourceType))
         {
@@ -410,9 +999,9 @@ internal sealed class MapPlanBuilder
 
         var pair = new TypePair(sourceType, destinationType);
 
-        if (_configuration.TypeMaps.ContainsKey(pair))
+        if (_configuration.TryGetTypeMap(pair, out _))
         {
-            return NestedMap(value, destinationType, existing, mode, visiting);
+            return NestedMap(value, destinationType, existing, state);
         }
 
         if (mode == PlanMode.Project && destinationType.IsAssignableFrom(sourceType))
@@ -420,9 +1009,19 @@ internal sealed class MapPlanBuilder
             return EnsureType(value, destinationType);
         }
 
+        if (mode == PlanMode.Map && IsStringObjectDictionary(sourceType) && IsComplexObject(destinationType))
+        {
+            return BuildFromDictionary(value, destinationType, state);
+        }
+
+        if (mode == PlanMode.Map && IsComplexObject(sourceType) && IsStringObjectDictionaryTarget(destinationType))
+        {
+            return BuildToDictionary(value, destinationType, state);
+        }
+
         if (IsCollectionPair(sourceType, destinationType))
         {
-            return ConvertCollection(value, destinationType, mode, visiting);
+            return ConvertCollection(value, destinationType, state);
         }
 
         if (destinationType.IsAssignableFrom(sourceType))
@@ -435,7 +1034,7 @@ internal sealed class MapPlanBuilder
 
         if (sourceUnderlying is not null)
         {
-            var inner = ConvertValue(Expression.Property(value, "Value"), destinationUnderlying ?? destinationType, null, mode, visiting);
+            var inner = ConvertValue(Expression.Property(value, "Value"), destinationUnderlying ?? destinationType, null, state, owner);
 
             if (mode == PlanMode.Project)
             {
@@ -450,7 +1049,7 @@ internal sealed class MapPlanBuilder
 
         if (destinationUnderlying is not null)
         {
-            var inner = EnsureType(ConvertValue(value, destinationUnderlying, null, mode, visiting), destinationType);
+            var inner = EnsureType(ConvertValue(value, destinationUnderlying, null, state, owner), destinationType);
 
             if (mode == PlanMode.Map && CanBeNull(sourceType))
             {
@@ -505,6 +1104,11 @@ internal sealed class MapPlanBuilder
             return ConvertFromString(value, destinationType);
         }
 
+        if (sourceType == typeof(object) && mode == PlanMode.Map)
+        {
+            return Expression.Call(ObjectConvertMethod.MakeGenericMethod(destinationType), value);
+        }
+
         if ((IsNumeric(sourceType) || sourceType == typeof(bool) || sourceType == typeof(char)) &&
             (IsNumeric(destinationType) || destinationType == typeof(bool) || destinationType == typeof(char)))
         {
@@ -523,7 +1127,7 @@ internal sealed class MapPlanBuilder
 
         if (!TypeInfoCache.IsSimple(sourceType) && !TypeInfoCache.IsSimple(destinationType))
         {
-            return NestedMap(value, destinationType, existing, mode, visiting);
+            return NestedMap(value, destinationType, existing, state);
         }
 
         try
@@ -534,6 +1138,32 @@ internal sealed class MapPlanBuilder
         {
             throw new BiMapperException($"Cannot map {sourceType.FullName} to {destinationType.FullName}.", ex);
         }
+    }
+
+    private Expression ApplyTransforms(Expression value, Type memberType, TypeMapConfig? typeMap)
+    {
+        var result = value;
+
+        if (typeMap is not null)
+        {
+            foreach (var transformer in typeMap.ValueTransformers)
+            {
+                if (transformer.Parameters[0].Type == memberType)
+                {
+                    result = ParameterReplacer.Replace(transformer, EnsureType(result, memberType));
+                }
+            }
+        }
+
+        foreach (var transformer in _options.ValueTransformers)
+        {
+            if (transformer.Parameters[0].Type == memberType)
+            {
+                result = ParameterReplacer.Replace(transformer, EnsureType(result, memberType));
+            }
+        }
+
+        return result;
     }
 
     private static Expression ConvertFromString(Expression value, Type destinationType)
@@ -563,42 +1193,43 @@ internal sealed class MapPlanBuilder
             parsed);
     }
 
-    private Expression NestedMap(Expression value, Type destinationType, Expression? existing, PlanMode mode, HashSet<TypePair>? visiting)
+    private Expression NestedMap(Expression value, Type destinationType, Expression? existing, PlanState state)
     {
         var pair = new TypePair(value.Type, destinationType);
 
-        _configuration.TypeMaps.TryGetValue(pair, out var typeMap);
+        _configuration.TryGetTypeMap(pair, out var typeMap);
 
         EnsureMapAllowed(pair, typeMap);
 
-        if (mode == PlanMode.Map && visiting is not null && visiting.Count < 6 && visiting.Add(pair))
+        if (state.Mode == PlanMode.Map)
         {
-            var block = BuildMapBlock(value, existing ?? Expression.Default(destinationType), pair, typeMap, visiting);
+            var canInline = state.Visiting.Count < 6 &&
+                            !state.Visiting.Contains(pair) &&
+                            (state.Context is not null || !RequiresContext(pair)) &&
+                            !(state.Context is not null && UsesPreserveReferences(pair, typeMap));
 
-            visiting.Remove(pair);
+            if (canInline)
+            {
+                state.Visiting.Add(pair);
 
-            return block;
+                var block = BuildMapBlock(value, existing ?? Expression.Default(destinationType), pair, typeMap, state);
+
+                state.Visiting.Remove(pair);
+
+                return block;
+            }
+
+            return EntryCall(value, pair, existing ?? Expression.Default(destinationType), state);
         }
 
-        if (mode == PlanMode.Map)
-        {
-            var entry = _mapper.GetEntry(pair);
-
-            return Expression.Call(
-                Expression.Constant(entry),
-                entry.GetType().GetMethod("Map")!,
-                value,
-                existing ?? Expression.Default(destinationType));
-        }
-
-        if (visiting is null || !visiting.Add(pair))
+        if (!state.Visiting.Add(pair))
         {
             return Expression.Default(destinationType);
         }
 
-        var body = BuildProjectionBody(value, destinationType, typeMap, visiting);
+        var body = BuildProjectionBody(value, destinationType, typeMap, state);
 
-        visiting.Remove(pair);
+        state.Visiting.Remove(pair);
 
         if (!CanBeNull(value.Type))
         {
@@ -611,9 +1242,119 @@ internal sealed class MapPlanBuilder
             EnsureType(body, destinationType));
     }
 
-    private Expression ConvertCollection(Expression value, Type destinationType, PlanMode mode, HashSet<TypePair>? visiting)
+    private Expression EntryCall(Expression value, TypePair pair, Expression existing, PlanState state)
+    {
+        var entry = _mapper.GetEntry(pair);
+        var entryType = entry.GetType();
+
+        if (state.Context is not null)
+        {
+            return Expression.Call(Expression.Constant(entry), entryType.GetMethod("MapWithContext")!, value, EnsureType(existing, pair.Destination), state.Context);
+        }
+
+        return Expression.Call(Expression.Constant(entry), entryType.GetMethod("Map")!, value, EnsureType(existing, pair.Destination));
+    }
+
+    private static Expression BuildFromDictionary(Expression value, Type destinationType, PlanState state)
+    {
+        var dictionary = Expression.Variable(typeof(IDictionary<string, object?>), "dictionary");
+        var result = Expression.Variable(destinationType, "fromDictionary");
+        var slot = Expression.Variable(typeof(object), "slot");
+        var constructor = destinationType.GetConstructor(Type.EmptyTypes)
+            ?? throw new BiMapperException($"{destinationType.FullName} needs a parameterless constructor to be mapped from a dictionary.");
+
+        var statements = new List<Expression>
+        {
+            Expression.Assign(dictionary, Expression.Convert(value, typeof(IDictionary<string, object?>))),
+            Expression.Assign(result, Expression.New(constructor))
+        };
+
+        foreach (var member in TypeInfoCache.GetWritableMembers(destinationType))
+        {
+            var memberType = TypeInfoCache.GetMemberType(member);
+
+            statements.Add(Expression.IfThen(
+                Expression.Call(DictionaryTryGetMethod, dictionary, Expression.Constant(member.Name), slot),
+                Expression.Assign(Expression.MakeMemberAccess(result, member), Expression.Call(ObjectConvertMethod.MakeGenericMethod(memberType), slot))));
+        }
+
+        statements.Add(result);
+
+        var block = Expression.Block(destinationType, [dictionary, result, slot], statements);
+
+        return Expression.Condition(Expression.Equal(value, Expression.Constant(null, value.Type)), Expression.Default(destinationType), block);
+    }
+
+    private static Expression BuildToDictionary(Expression value, Type destinationType, PlanState state)
+    {
+        var concreteType = destinationType == typeof(ExpandoObject) ? typeof(ExpandoObject) : typeof(Dictionary<string, object?>);
+        var dictionary = Expression.Variable(typeof(IDictionary<string, object?>), "toDictionary");
+        var source = Expression.Variable(value.Type, "dictionarySource");
+
+        var statements = new List<Expression>
+        {
+            Expression.Assign(source, value),
+            Expression.Assign(dictionary, Expression.Convert(Expression.New(concreteType), typeof(IDictionary<string, object?>)))
+        };
+
+        foreach (var member in TypeInfoCache.GetReadableMembers(value.Type).Values)
+        {
+            statements.Add(Expression.Assign(
+                Expression.Property(dictionary, DictionaryIndexer, Expression.Constant(member.Name)),
+                Expression.Convert(Expression.MakeMemberAccess(source, member), typeof(object))));
+        }
+
+        statements.Add(Expression.Convert(dictionary, destinationType));
+
+        var block = Expression.Block(destinationType, [dictionary, source], statements);
+
+        return Expression.Condition(Expression.Equal(value, Expression.Constant(null, value.Type)), Expression.Default(destinationType), block);
+    }
+
+    private bool TryBuildMergeInto(Expression value, Expression existing, Type memberType, out Expression merged)
+    {
+        merged = null!;
+
+        var sourceElement = TypeInfoCache.GetEnumerableElementType(value.Type);
+        var destinationElement = TypeInfoCache.GetEnumerableElementType(memberType);
+
+        if (sourceElement is null || destinationElement is null || memberType.IsArray || TypeInfoCache.IsSimple(memberType))
+        {
+            return false;
+        }
+
+        var collectionInterface = typeof(ICollection<>).MakeGenericType(destinationElement);
+
+        if (!collectionInterface.IsAssignableFrom(memberType))
+        {
+            return false;
+        }
+
+        var concrete = memberType.IsInterface || memberType.IsAbstract ? typeof(List<>).MakeGenericType(destinationElement) : memberType;
+        var constructor = concrete.GetConstructor(Type.EmptyTypes);
+
+        if (constructor is null)
+        {
+            return false;
+        }
+
+        var create = Expression.Lambda(typeof(Func<>).MakeGenericType(memberType), Expression.Convert(Expression.New(constructor), memberType));
+        var enumerableType = typeof(IEnumerable<>).MakeGenericType(sourceElement);
+
+        merged = Expression.Call(
+            MergeIntoHelper.MakeGenericMethod(sourceElement, destinationElement, memberType),
+            existing,
+            EnsureType(value, enumerableType),
+            CompileElementMap(sourceElement, destinationElement),
+            Expression.Constant(create.Compile()));
+
+        return true;
+    }
+
+    private Expression ConvertCollection(Expression value, Type destinationType, PlanState state)
     {
         var sourceType = value.Type;
+        var mode = state.Mode;
 
         if (TypeInfoCache.IsDictionary(destinationType, out var destinationKey, out var destinationValue) &&
             TypeInfoCache.IsDictionary(sourceType, out var sourceKey, out var sourceValue) &&
@@ -624,9 +1365,9 @@ internal sealed class MapPlanBuilder
             var valueMap = CompileElementMap(sourceValue, destinationValue);
             var pairsType = typeof(IEnumerable<>).MakeGenericType(typeof(KeyValuePair<,>).MakeGenericType(sourceKey, sourceValue));
 
-            return EnsureType(
+            return WrapNullCollection(value, destinationType, EnsureType(
                 Expression.Call(ToDictionaryHelper.MakeGenericMethod(sourceKey, sourceValue, destinationValue), Expression.Convert(value, pairsType), valueMap),
-                destinationType);
+                destinationType));
         }
 
         var sourceElement = TypeInfoCache.GetEnumerableElementType(sourceType)!;
@@ -634,11 +1375,17 @@ internal sealed class MapPlanBuilder
         var enumerableType = typeof(IEnumerable<>).MakeGenericType(sourceElement);
         var enumerable = sourceType == enumerableType ? value : Expression.Convert(value, enumerableType);
 
-        if (mode == PlanMode.Project)
+        if (mode == PlanMode.Project || state.Context is not null)
         {
             var element = Expression.Parameter(sourceElement, "item");
-            var selector = Expression.Lambda(ConvertValue(element, destinationElement, null, PlanMode.Project, visiting), element);
+            var elementState = mode == PlanMode.Project ? state : new PlanState(PlanMode.Map, state.Context, null, state.Visiting);
+            var selector = Expression.Lambda(EnsureType(ConvertValue(element, destinationElement, null, elementState, null), destinationElement), element);
             var selected = Expression.Call(EnumerableSelect.MakeGenericMethod(sourceElement, destinationElement), enumerable, selector);
+
+            if (mode == PlanMode.Map)
+            {
+                return WrapNullSource(value, destinationType, MaterializeSelected(selected, destinationType, destinationElement));
+            }
 
             if (destinationType.IsArray)
             {
@@ -654,60 +1401,181 @@ internal sealed class MapPlanBuilder
         }
 
         var map = CompileElementMap(sourceElement, destinationElement);
+        Expression converted;
 
         if (destinationType.IsArray)
         {
-            return Expression.Call(ToArrayHelper.MakeGenericMethod(sourceElement, destinationElement), enumerable, map);
+            converted = Expression.Call(ToArrayHelper.MakeGenericMethod(sourceElement, destinationElement), enumerable, map);
+        }
+        else if (IsSetType(destinationType, destinationElement))
+        {
+            converted = EnsureType(Expression.Call(ToHashSetHelper.MakeGenericMethod(sourceElement, destinationElement), enumerable, map), destinationType);
+        }
+        else if (destinationType.IsAssignableFrom(typeof(List<>).MakeGenericType(destinationElement)))
+        {
+            converted = EnsureType(Expression.Call(ToListHelper.MakeGenericMethod(sourceElement, destinationElement), enumerable, map), destinationType);
+        }
+        else if (!destinationType.IsAbstract &&
+                 destinationType.GetConstructor(Type.EmptyTypes) is not null &&
+                 typeof(ICollection<>).MakeGenericType(destinationElement).IsAssignableFrom(destinationType))
+        {
+            converted = Expression.Call(ToCollectionHelper.MakeGenericMethod(sourceElement, destinationElement, destinationType), enumerable, map);
+        }
+        else
+        {
+            throw new BiMapperException($"Cannot map collection {sourceType.FullName} to {destinationType.FullName}.");
+        }
+
+        return WrapNullCollection(value, destinationType, converted);
+    }
+
+    private static Expression MaterializeSelected(Expression selected, Type destinationType, Type destinationElement)
+    {
+        if (destinationType.IsArray)
+        {
+            return Expression.Call(EnumerableToArray.MakeGenericMethod(destinationElement), selected);
         }
 
         if (IsSetType(destinationType, destinationElement))
         {
-            return EnsureType(Expression.Call(ToHashSetHelper.MakeGenericMethod(sourceElement, destinationElement), enumerable, map), destinationType);
+            return EnsureType(Expression.Call(EnumerableToHashSet.MakeGenericMethod(destinationElement), selected), destinationType);
         }
 
         if (destinationType.IsAssignableFrom(typeof(List<>).MakeGenericType(destinationElement)))
         {
-            return EnsureType(Expression.Call(ToListHelper.MakeGenericMethod(sourceElement, destinationElement), enumerable, map), destinationType);
+            return EnsureType(Expression.Call(EnumerableToList.MakeGenericMethod(destinationElement), selected), destinationType);
         }
 
-        if (!destinationType.IsAbstract &&
-            destinationType.GetConstructor(Type.EmptyTypes) is not null &&
-            typeof(ICollection<>).MakeGenericType(destinationElement).IsAssignableFrom(destinationType))
+        var constructor = destinationType.GetConstructor([typeof(IEnumerable<>).MakeGenericType(destinationElement)])
+            ?? throw new BiMapperException($"Cannot create collection {destinationType.FullName}.");
+
+        return Expression.New(constructor, selected);
+    }
+
+    private Expression WrapNullSource(Expression value, Type destinationType, Expression converted)
+    {
+        if (!CanBeNull(value.Type))
         {
-            return Expression.Call(ToCollectionHelper.MakeGenericMethod(sourceElement, destinationElement, destinationType), enumerable, map);
+            return converted;
         }
 
-        throw new BiMapperException($"Cannot map collection {sourceType.FullName} to {destinationType.FullName}.");
+        Expression empty = _options.AllowNullCollections
+            ? Expression.Default(destinationType)
+            : MaterializeSelected(Expression.Call(typeof(Enumerable), nameof(Enumerable.Empty), [TypeInfoCache.GetEnumerableElementType(destinationType)!]), destinationType, TypeInfoCache.GetEnumerableElementType(destinationType)!);
+
+        return Expression.Condition(Expression.Equal(value, Expression.Constant(null, value.Type)), EnsureType(empty, destinationType), EnsureType(converted, destinationType));
+    }
+
+    private Expression WrapNullCollection(Expression value, Type destinationType, Expression converted)
+    {
+        if (!_options.AllowNullCollections || !CanBeNull(value.Type))
+        {
+            return converted;
+        }
+
+        return Expression.Condition(Expression.Equal(value, Expression.Constant(null, value.Type)), Expression.Default(destinationType), EnsureType(converted, destinationType));
     }
 
     private ConstantExpression CompileElementMap(Type sourceElement, Type destinationElement)
     {
         var element = Expression.Parameter(sourceElement, "item");
-        var body = ConvertValue(element, destinationElement, null, PlanMode.Map, []);
+        var body = EnsureType(ConvertValue(element, destinationElement, null, new PlanState(PlanMode.Map, null), null), destinationElement);
         var lambda = Expression.Lambda(typeof(Func<,>).MakeGenericType(sourceElement, destinationElement), body, element);
 
         return Expression.Constant(lambda.Compile());
     }
 
-    private IEnumerable<Action<object, object>> GetAfterMaps(TypePair pair, TypeMapConfig? typeMap)
+    private static MemberConfig? GetMemberConfig(TypeMapConfig? typeMap, MemberInfo member)
     {
         if (typeMap is null)
         {
-            yield break;
+            return null;
         }
 
-        foreach (var (predicate, afterMap) in _configuration.GlobalAfterMaps)
+        typeMap.Members.TryGetValue(member.Name, out var configured);
+
+        if (typeMap.ForAllMembers is null && (typeMap.ForAllOtherMembers is null || configured is not null))
         {
-            if (predicate(pair.Source, pair.Destination))
+            return configured;
+        }
+
+        var effective = new MemberConfig(member);
+
+        if (configured is not null)
+        {
+            effective.CopyFrom(configured);
+        }
+        else
+        {
+            typeMap.ForAllOtherMembers?.Invoke(effective);
+        }
+
+        typeMap.ForAllMembers?.Invoke(effective);
+
+        return effective;
+    }
+
+    private bool IsCyclic(Type destinationType)
+    {
+        return _cyclic.GetOrAdd(destinationType, static type =>
+        {
+            var visited = new HashSet<Type>();
+            var stack = new Stack<Type>();
+
+            foreach (var child in ComplexMemberTypes(type))
             {
-                yield return afterMap;
+                stack.Push(child);
+            }
+
+            while (stack.Count > 0)
+            {
+                var current = stack.Pop();
+
+                if (current == type)
+                {
+                    return true;
+                }
+
+                if (!visited.Add(current))
+                {
+                    continue;
+                }
+
+                foreach (var child in ComplexMemberTypes(current))
+                {
+                    stack.Push(child);
+                }
+            }
+
+            return false;
+        });
+    }
+
+    private static IEnumerable<Type> ComplexMemberTypes(Type type)
+    {
+        foreach (var member in TypeInfoCache.GetWritableMembers(type))
+        {
+            var memberType = TypeInfoCache.GetMemberType(member);
+            var elementType = TypeInfoCache.GetEnumerableElementType(memberType);
+            var candidate = elementType ?? memberType;
+
+            if (!TypeInfoCache.IsSimple(candidate) && !candidate.IsValueType)
+            {
+                yield return candidate;
             }
         }
+    }
 
-        foreach (var afterMap in typeMap.AfterMaps)
+    private static int InheritanceDepth(Type type)
+    {
+        var depth = 0;
+
+        for (var current = type.BaseType; current is not null; current = current.BaseType)
         {
-            yield return afterMap;
+            depth++;
         }
+
+        return depth;
     }
 
     private void EnsureMapAllowed(TypePair pair, TypeMapConfig? typeMap)
@@ -716,6 +1584,23 @@ internal sealed class MapPlanBuilder
         {
             throw new BiMapperException($"Missing map configuration for {pair.Source.FullName} -> {pair.Destination.FullName}.");
         }
+    }
+
+    private static bool IsStringObjectDictionary(Type type)
+    {
+        return typeof(IDictionary<string, object?>).IsAssignableFrom(type);
+    }
+
+    private static bool IsStringObjectDictionaryTarget(Type type)
+    {
+        return type == typeof(ExpandoObject) ||
+               type == typeof(Dictionary<string, object?>) ||
+               type == typeof(IDictionary<string, object?>);
+    }
+
+    private static bool IsComplexObject(Type type)
+    {
+        return !TypeInfoCache.IsSimple(type) && !type.IsValueType && TypeInfoCache.GetEnumerableElementType(type) is null;
     }
 
     private static bool IsCollectionPair(Type sourceType, Type destinationType)

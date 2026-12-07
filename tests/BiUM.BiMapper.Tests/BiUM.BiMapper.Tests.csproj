@@ -8,6 +8,7 @@
   <ItemGroup>
     <PackageReference Include="FluentAssertions" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio">
       <PrivateAssets>all</PrivateAssets>
@@ -17,5 +18,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\BiUM.BiMapper\BiUM.BiMapper.csproj" />
+    <ProjectReference Include="..\..\src\BiUM.BiMapper.DependencyInjection\BiUM.BiMapper.DependencyInjection.csproj" />
   </ItemGroup>
 </Project>

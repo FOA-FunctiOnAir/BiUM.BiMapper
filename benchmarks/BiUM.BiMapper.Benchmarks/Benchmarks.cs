@@ -10,6 +10,7 @@ public class FlatMapBenchmarks
     private AutoMapper.IMapper _autoMapper = null!;
     private TypeAdapterConfig _mapster = null!;
     private IMapper _biMapper = null!;
+    private IMapper _biMapperGenerated = null!;
     private Order _order = null!;
 
     [GlobalSetup]
@@ -18,6 +19,7 @@ public class FlatMapBenchmarks
         _autoMapper = Mappers.CreateAutoMapper(out _);
         _mapster = Mappers.CreateMapster();
         _biMapper = Mappers.CreateBiMapper();
+        _biMapperGenerated = Mappers.CreateBiMapper(useGeneratedMaps: true);
         _order = TestData.CreateOrder(0);
     }
 
@@ -46,6 +48,9 @@ public class FlatMapBenchmarks
     public OrderFlatDto BiMapper() => _biMapper.Map<OrderFlatDto>(_order);
 
     [Benchmark]
+    public OrderFlatDto BiMapperGenerated() => _biMapperGenerated.Map<OrderFlatDto>(_order);
+
+    [Benchmark]
     public OrderFlatDto BiMapperTyped() => _biMapper.Map<Order, OrderFlatDto>(_order);
 }
 
@@ -55,6 +60,7 @@ public class NestedMapBenchmarks
     private AutoMapper.IMapper _autoMapper = null!;
     private TypeAdapterConfig _mapster = null!;
     private IMapper _biMapper = null!;
+    private IMapper _biMapperGenerated = null!;
     private Order _order = null!;
 
     [Params(10)]
@@ -66,6 +72,7 @@ public class NestedMapBenchmarks
         _autoMapper = Mappers.CreateAutoMapper(out _);
         _mapster = Mappers.CreateMapster();
         _biMapper = Mappers.CreateBiMapper();
+        _biMapperGenerated = Mappers.CreateBiMapper(useGeneratedMaps: true);
         _order = TestData.CreateOrder(Lines);
     }
 
@@ -80,6 +87,9 @@ public class NestedMapBenchmarks
 
     [Benchmark]
     public OrderDto BiMapper() => _biMapper.Map<OrderDto>(_order);
+
+    [Benchmark]
+    public OrderDto BiMapperGenerated() => _biMapperGenerated.Map<OrderDto>(_order);
 }
 
 [MemoryDiagnoser]
@@ -88,6 +98,7 @@ public class ListMapBenchmarks
     private AutoMapper.IMapper _autoMapper = null!;
     private TypeAdapterConfig _mapster = null!;
     private IMapper _biMapper = null!;
+    private IMapper _biMapperGenerated = null!;
     private List<Order> _orders = null!;
 
     [Params(1000)]
@@ -99,6 +110,7 @@ public class ListMapBenchmarks
         _autoMapper = Mappers.CreateAutoMapper(out _);
         _mapster = Mappers.CreateMapster();
         _biMapper = Mappers.CreateBiMapper();
+        _biMapperGenerated = Mappers.CreateBiMapper(useGeneratedMaps: true);
         _orders = [.. Enumerable.Range(0, Count).Select(_ => TestData.CreateOrder(3))];
     }
 
@@ -113,6 +125,9 @@ public class ListMapBenchmarks
 
     [Benchmark]
     public List<OrderDto> BiMapper() => _biMapper.Map<List<OrderDto>>(_orders);
+
+    [Benchmark]
+    public List<OrderDto> BiMapperGenerated() => _biMapperGenerated.Map<List<OrderDto>>(_orders);
 }
 
 [MemoryDiagnoser]
@@ -161,4 +176,7 @@ public class StartupBenchmarks
 
     [Benchmark]
     public OrderDto BiMapper() => Mappers.CreateBiMapper().Map<OrderDto>(_order);
+
+    [Benchmark]
+    public OrderDto BiMapperGenerated() => Mappers.CreateBiMapper(useGeneratedMaps: true).Map<OrderDto>(_order);
 }

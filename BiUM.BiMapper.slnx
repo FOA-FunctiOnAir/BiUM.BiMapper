@@ -15,8 +15,11 @@
   <Folder Name="/src/">
     <File Path="src/Directory.Build.props" />
     <Project Path="src/BiUM.BiMapper/BiUM.BiMapper.csproj" />
+    <Project Path="src/BiUM.BiMapper.Generators/BiUM.BiMapper.Generators.csproj" />
+    <Project Path="src/BiUM.BiMapper.DependencyInjection/BiUM.BiMapper.DependencyInjection.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/BiUM.BiMapper.Generators.Tests/BiUM.BiMapper.Generators.Tests.csproj" />
     <Project Path="tests/BiUM.BiMapper.Tests/BiUM.BiMapper.Tests.csproj" />
   </Folder>
   <Folder Name="/benchmarks/">
