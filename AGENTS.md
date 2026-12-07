@@ -49,6 +49,7 @@ Every new feature needs tests in `tests/BiUM.BiMapper.Tests` (and, when it affec
 - `ForAllMaps(Func<Type, Type, LambdaExpression?>)` after-maps are inlined into the compiled plan (BiUM uses it for audit fields); `ForAllMaps(predicate, Action<object, object>)` is invoked as a delegate.
 - `IMapper.Warmup(includeProjections)` compiles every configured map (typed and object entry) and projection; returns failures instead of throwing. BiUM runs it in a background hosted service at startup.
 - `[IgnoreMap]` (any attribute with that name) excludes a destination member in runtime plans, validation, the generator and BIM001.
+- BIM001 is a compilation-end diagnostic: it collects every property/field assignment in the compilation (outside the destination type's own constructors) and only reports unmapped members that are never assigned. It therefore appears on full builds, not as you type.
 - Generated maps register a typed delegate and an object delegate (`Register(fingerprint, factory, objectFactory)`); the object delegate is used for `Map<T>(object)` when no after-map has to be composed.
 - Projection parameters: closure members are collected once per projection; per call only the matching `parameters` values are read (compiled getters) and replaced. Deliberately no cache per parameter value (low gain, unbounded cardinality).
 

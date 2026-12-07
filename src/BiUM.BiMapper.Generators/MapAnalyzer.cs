@@ -2,7 +2,9 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Diagnostics;
+using Microsoft.CodeAnalysis.Operations;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
@@ -20,7 +22,8 @@ public sealed class MapAnalyzer : DiagnosticAnalyzer
         "'{0}.{1}' has no matching source member on '{2}'",
         "BiMapper",
         DiagnosticSeverity.Warning,
-        isEnabledByDefault: true);
+        isEnabledByDefault: true,
+        customTags: WellKnownDiagnosticTags.CompilationEnd);
 
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics => ImmutableArray.Create(MissingSource);
 
@@ -28,8 +31,31 @@ public sealed class MapAnalyzer : DiagnosticAnalyzer
     {
         context.ConfigureGeneratedCodeAnalysis(GeneratedCodeAnalysisFlags.None);
         context.EnableConcurrentExecution();
-        context.RegisterSyntaxNodeAction(AnalyzeInvocation, SyntaxKind.InvocationExpression);
-        context.RegisterSymbolAction(AnalyzeType, SymbolKind.NamedType);
+        context.RegisterCompilationStartAction(start =>
+        {
+            var assigned = new ConcurrentDictionary<ISymbol, byte>(SymbolEqualityComparer.Default);
+            var candidates = new ConcurrentBag<(Location Location, string Destination, ISymbol Member, string Source)>();
+
+            start.RegisterOperationAction(
+                operation => CollectAssignment(operation, assigned),
+                OperationKind.SimpleAssignment,
+                OperationKind.CompoundAssignment,
+                OperationKind.CoalesceAssignment);
+            start.RegisterSyntaxNodeAction(node => AnalyzeInvocation(node, candidates), SyntaxKind.InvocationExpression);
+            start.RegisterSymbolAction(symbol => AnalyzeType(symbol, candidates), SymbolKind.NamedType);
+            start.RegisterCompilationEndAction(end =>
+            {
+                foreach (var candidate in candidates)
+                {
+                    if (assigned.ContainsKey(candidate.Member.OriginalDefinition))
+                    {
+                        continue;
+                    }
+
+                    end.ReportDiagnostic(Diagnostic.Create(MissingSource, candidate.Location, candidate.Destination, candidate.Member.Name, candidate.Source));
+                }
+            });
+        });
     }
 
     internal static IReadOnlyList<ISymbol> GetUnmappedMembers(MapDefinition map, TypeRules rules)
@@ -122,15 +148,56 @@ public sealed class MapAnalyzer : DiagnosticAnalyzer
         return !sourceIsDictionary && rules.ResolveChain(map.Source, parameter.Name) is not null;
     }
 
-    private static void Report(Action<Diagnostic> report, MapDefinition map, TypeRules rules)
+    private static void Collect(ConcurrentBag<(Location Location, string Destination, ISymbol Member, string Source)> candidates, MapDefinition map, TypeRules rules)
     {
         foreach (var member in GetUnmappedMembers(map, rules))
         {
-            report(Diagnostic.Create(MissingSource, map.Location, map.Destination.Name, member.Name, map.Source.Name));
+            candidates.Add((map.Location, map.Destination.Name, member, map.Source.Name));
         }
     }
 
-    private static void AnalyzeInvocation(SyntaxNodeAnalysisContext context)
+    private static void CollectAssignment(OperationAnalysisContext context, ConcurrentDictionary<ISymbol, byte> assigned)
+    {
+        if (context.Operation is not IAssignmentOperation assignment)
+        {
+            return;
+        }
+
+        ISymbol? member = assignment.Target switch
+        {
+            IPropertyReferenceOperation property => property.Property,
+            IFieldReferenceOperation field => field.Field,
+            _ => null
+        };
+
+        if (member is null)
+        {
+            return;
+        }
+
+        if (context.ContainingSymbol is IMethodSymbol { MethodKind: MethodKind.Constructor } constructor &&
+            InheritsFrom(constructor.ContainingType, member.ContainingType))
+        {
+            return;
+        }
+
+        assigned.TryAdd(member.OriginalDefinition, 0);
+    }
+
+    private static bool InheritsFrom(INamedTypeSymbol? type, INamedTypeSymbol? baseType)
+    {
+        for (var current = type; current is not null; current = current.BaseType)
+        {
+            if (SymbolEqualityComparer.Default.Equals(current.OriginalDefinition, baseType?.OriginalDefinition))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static void AnalyzeInvocation(SyntaxNodeAnalysisContext context, ConcurrentBag<(Location Location, string Destination, ISymbol Member, string Source)> candidates)
     {
         var invocation = (InvocationExpressionSyntax)context.Node;
 
@@ -143,11 +210,11 @@ public sealed class MapAnalyzer : DiagnosticAnalyzer
 
         if (map is not null)
         {
-            Report(context.ReportDiagnostic, map, new TypeRules(context.SemanticModel.Compilation));
+            Collect(candidates, map, new TypeRules(context.SemanticModel.Compilation));
         }
     }
 
-    private static void AnalyzeType(SymbolAnalysisContext context)
+    private static void AnalyzeType(SymbolAnalysisContext context, ConcurrentBag<(Location Location, string Destination, ISymbol Member, string Source)> candidates)
     {
         if (context.Symbol is not INamedTypeSymbol type)
         {
@@ -160,7 +227,7 @@ public sealed class MapAnalyzer : DiagnosticAnalyzer
         {
             rules ??= new TypeRules(context.Compilation);
 
-            Report(context.ReportDiagnostic, map, rules);
+            Collect(candidates, map, rules);
         }
     }
 }

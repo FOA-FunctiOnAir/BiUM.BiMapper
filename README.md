@@ -62,7 +62,7 @@ AutoMapper offers the same idea; Mapster's `ProjectToType` has no parameter subs
 **Performance and tooling**
 - No reflection on the hot path, nested maps inlined, typed calls through static generic slots, `Warmup()` to compile everything at startup.
 - Source generator (shipped in the package): maps that use only the convention / `MapFrom` lambda / `Ignore` subset are generated at compile time and used automatically (NativeAOT friendly); everything else falls back to compiled expressions.
-- Analyzer `BIM001`: warns at build time when a destination member has no matching source member.
+- Analyzer `BIM001`: warns at build time when a destination member has no matching source member and is never assigned anywhere else in the project (members filled after mapping, e.g. `dto.Client = …` in a repository or an object initializer, are not reported; assignments in the destination type's own constructor do not count).
 - `BiUM.BiMapper.DependencyInjection`: `services.AddBiMapper(assemblies)` registers profiles, `IMapper` and resolver/converter types.
 
 ## Benchmarks

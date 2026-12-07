@@ -56,6 +56,18 @@ public class AnalyzerTests
         {
         }
 
+        public class SelfInitDestination
+        {
+            public SelfInitDestination()
+            {
+                Missing = "default";
+            }
+
+            public int Id { get; set; }
+
+            public string? Missing { get; set; }
+        }
+
         public class AuditedDestination
         {
             public int Id { get; set; }
@@ -117,6 +129,30 @@ public class AnalyzerTests
         var diagnostics = await Analyze("CreateMap<Source, AuditedDestination>();");
 
         diagnostics.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Does_not_report_members_assigned_elsewhere()
+    {
+        var diagnostics = await Analyze("CreateMap<Source, Destination>(); var d = new Destination(); d.Missing = \"filled\";");
+
+        diagnostics.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Does_not_report_members_set_in_object_initializers()
+    {
+        var diagnostics = await Analyze("CreateMap<Source, Destination>(); _ = new Destination { Missing = \"filled\" };");
+
+        diagnostics.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Reports_members_only_initialised_in_their_own_constructor()
+    {
+        var diagnostics = await Analyze("CreateMap<Source, SelfInitDestination>();");
+
+        diagnostics.Should().ContainSingle().Which.GetMessage().Should().Contain("SelfInitDestination.Missing");
     }
 
     [Fact]
